@@ -81,8 +81,8 @@ jobs:
           - {device_type: qcs6490-rb3gen2, board: qcs6490-rb3gen2-vision-kit, storage: ufs}
           - {device_type: lemans-evk,      board: iq-9075-evk,                storage: ufs}
           - {device_type: monaco-evk,      board: iq-8275-evk,                storage: ufs}
-          - {device_type: hamoa-evk,       board: iq-x7181-evk,               storage: ufs, firehose_program: xbl_s_devprg_ns.melf, rawprogram: "rawprogram0.xml rawprogram1.xml", patch: "patch0.xml patch1.xml"}
-          - {device_type: purwa-evk,       board: iq-x7181-evk,               storage: ufs, firehose_program: xbl_s_devprg_ns.melf, rawprogram: "rawprogram0.xml rawprogram1.xml", patch: "patch0.xml patch1.xml"}
+          - {device_type: hamoa-evk,       board: iq-x7181-evk,               storage: ufs, firehose_program: xbl_s_devprg_ns.melf, rawprogram: "rawprogram0.xml rawprogram1.xml", patch: "patch1.xml"}
+          - {device_type: purwa-evk,       board: iq-x7181-evk,               storage: ufs, firehose_program: xbl_s_devprg_ns.melf, rawprogram: "rawprogram0.xml rawprogram1.xml", patch: "patch1.xml"}
     runs-on:
       group: GHA-Kernel-SelfHosted-RG
       labels: [self-hosted, kernel-prd-u2404-x64-large-od-ephem]
