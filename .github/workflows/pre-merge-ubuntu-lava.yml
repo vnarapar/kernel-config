@@ -1,0 +1,222 @@
+name: pre_merge_ubuntu_lava
+run-name: "ubuntu LAVA: ${{ inputs.repo }} ${{ inputs.sha }} (build ${{ inputs.build_run }})"
+
+# Runs alongside ubuntu-qcom-kernel's own "Distro image validation" flow.
+# Does not touch the kernel/yocto pre_merge pipeline.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Head SHA of the PR (used for status reporting)
+        type: string
+        required: true
+      pr:
+        description: Pull request number
+        type: string
+        required: false
+        default: "0"
+      repo:
+        description: Target repository
+        type: string
+        required: false
+        default: qualcomm-linux/ubuntu-qcom-kernel
+      build_run:
+        description: "<run_id>-<attempt> folder of the premerge build, e.g. 38710799892-2"
+        type: string
+        required: true
+      image_flavor:
+        description: Ubuntu image flavor (desktop or server)
+        type: string
+        required: false
+        default: desktop
+      machine:
+        description: Machine key from ci/MACHINES.json
+        type: string
+        required: false
+        default: lemans-evk
+      firehose_program:
+        type: string
+        required: false
+        default: prog_firehose_ddr.elf
+      rawprogram:
+        type: string
+        required: false
+        default: rawprogram0.xml rawprogram1.xml rawprogram2.xml rawprogram3.xml rawprogram4.xml rawprogram5.xml
+      patch:
+        type: string
+        required: false
+        default: patch0.xml patch1.xml patch2.xml patch3.xml patch4.xml patch5.xml
+      test_args:
+        description: Extra job_render arguments selecting tests, e.g. "--meta-qcom-nightly_config1"
+        type: string
+        required: false
+        default: "--meta-qcom-nightly_config1"
+  workflow_call:
+    inputs:
+      sha: {type: string, required: true}
+      pr: {type: string, required: false, default: "0"}
+      repo: {type: string, required: false, default: qualcomm-linux/ubuntu-qcom-kernel}
+      build_run: {type: string, required: true}
+      image_flavor: {type: string, required: false, default: desktop}
+      machine: {type: string, required: false, default: lemans-evk}
+      firehose_program: {type: string, required: false, default: prog_firehose_ddr.elf}
+      rawprogram: {type: string, required: false, default: "rawprogram0.xml rawprogram1.xml rawprogram2.xml rawprogram3.xml rawprogram4.xml rawprogram5.xml"}
+      patch: {type: string, required: false, default: "patch0.xml patch1.xml patch2.xml patch3.xml patch4.xml patch5.xml"}
+      test_args: {type: string, required: false, default: "--meta-qcom-nightly_config1"}
+
+jobs:
+  init-status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: qualcomm-linux/kernel-config/.github/actions/workflow_status@main
+        with:
+          sha: ${{ inputs.sha }}
+          action_mode: start
+          check_name: ubuntu-lava-test
+          repo: ${{ inputs.repo }}
+          GH_TOKEN: ${{ secrets.PAT }}
+
+  test:
+    needs: init-status
+    runs-on:
+      group: GHA-Kernel-SelfHosted-RG
+      labels: [self-hosted, kernel-prd-u2404-x64-large-od-ephem]
+    outputs:
+      job_url: ${{ steps.submit.outputs.job_url }}
+    env:
+      DOCKER_IMAGE: ${{ vars.TECH_TEAM_NAMESPACE }}/kmake-image:${{ vars.KMAKE_IMAGE_VERSION }}
+      IMAGE_BUCKET: qli-prd-lecore-gh-artifacts
+      IMAGE_PREFIX: qualcomm-linux/pkg/premerge/ubuntu-qcom-kernel
+      BUILD_RUN: ${{ inputs.build_run }}
+      FLAVOR: ${{ inputs.image_flavor }}
+      MACHINE: ${{ inputs.machine }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+-[0-9]+$ ]] || { echo "build_run must look like 38710799892-2"; exit 1; }
+          [[ "$FLAVOR" =~ ^(desktop|server)$ ]] || { echo "image_flavor must be desktop or server"; exit 1; }
+
+      - name: Pull docker image
+        uses: qualcomm-linux/kernel-config/.github/actions/pull_docker_image@main
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+          registry: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+
+      - name: Clone job_render
+        run: cd .. && git clone https://github.com/qualcomm-linux/job_render
+
+      - name: Resolve machine and presign Ubuntu image
+        id: image
+        run: |
+          set -euo pipefail
+          lavaname=$(jq -er --arg m "$MACHINE" '.[$m].lavaname' ci/MACHINES.json)
+          board=$(jq -er --arg m "$MACHINE" '.[$m].rootfs' ci/MACHINES.json)
+          storage=$(jq -er --arg m "$MACHINE" '.[$m].storage' ci/MACHINES.json)
+          key="$IMAGE_PREFIX/$BUILD_RUN/qcom-ubuntu-iot-resolute-${FLAVOR}-canonical.images.tar.gz"
+          aws s3api head-object --bucket "$IMAGE_BUCKET" --key "$key" >/dev/null
+          url=$(aws s3 presign "s3://$IMAGE_BUCKET/$key" --expires-in 259200)
+          echo "::add-mask::$url"
+          {
+            echo "url=$url"
+            echo "lavaname=$lavaname"
+            echo "storage=$storage"
+            echo "path=qcom-ubuntu-iot-resolute-${FLAVOR}-canonical.images/${board}/${storage}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create cloudData.json
+        env:
+          FLASH_URL: ${{ steps.image.outputs.url }}
+          SHA: ${{ inputs.sha }}
+          PR: ${{ inputs.pr }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+          cd ../job_render
+          docker run -i --rm --user "$(id -u):$(id -g)" --workdir="$PWD" -v "$(dirname "$PWD")":"$(dirname "$PWD")" \
+            -e FLASH_URL -e SHA -e PR -e REPO -e FLAVOR -e BUILD_RUN "$DOCKER_IMAGE" \
+            jq '.artifacts.flash_image = env.FLASH_URL
+                | .id = env.SHA
+                | .name = ("kernel-ubuntu-" + env.FLAVOR)
+                | .data.kernel_revision.commit = env.SHA
+                | .data.kernel_revision.describe = ("PR:" + env.PR + ", Repo:" + env.REPO + ", Build:" + env.BUILD_RUN + ", Image:ubuntu-" + env.FLAVOR)' \
+            data/cloudData.json > temp.json && mv temp.json data/cloudData.json
+          # job_render looks up the dtb of the target here; the Ubuntu image carries its own
+          docker run -i --rm --user "$(id -u):$(id -g)" --workdir="$PWD" -v "$(dirname "$PWD")":"$(dirname "$PWD")" \
+            -e MACHINE "$DOCKER_IMAGE" \
+            jq '.artifacts["dtbs/qcom/" + env.MACHINE + ".dtb"] = ""' data/metadata.json > temp.json && mv temp.json data/metadata.json
+
+      - name: Render LAVA job definition
+        env:
+          TEST_ARGS: ${{ inputs.test_args }}
+          RENDER_LAVANAME: ${{ steps.image.outputs.lavaname }}
+          UBUNTU_IMAGE_PATH: ${{ steps.image.outputs.path }}
+          STORAGE: ${{ steps.image.outputs.storage }}
+          FIREHOSE_PROGRAM: ${{ inputs.firehose_program }}
+          RAWPROGRAM: ${{ inputs.rawprogram }}
+          PATCH: ${{ inputs.patch }}
+        run: |
+          set -euo pipefail
+          cd ../job_render
+          mkdir -p renders
+          rm -f renders/lava_job_definition*.yaml
+          export TARGET="$RENDER_LAVANAME" TARGET_DTB="$MACHINE" BOOT_METHOD=flasher DISTRO_TYPE=Ubuntu
+          # shellcheck disable=SC2086
+          python3 lava_Job_definition_generator.py --localjson ./data/cloudData.json --tag qcom-next_ci $TEST_ARGS
+          grep -q 'DISTRO_TYPE=Ubuntu' renders/lava_job_definition.yaml
+
+      - name: Submit LAVA job
+        id: submit
+        env:
+          LAVA_TOKEN: ${{ secrets.LAVA_OSS_TOKEN }}
+          LAVA_USER: ${{ secrets.LAVA_OSS_USER }}
+        run: |
+          set -euo pipefail
+          cd ../job_render
+          out="$(docker run -i --rm -e LAVA_TOKEN -e LAVA_USER --workdir="$PWD" -v "$(dirname "$PWD")":"$(dirname "$PWD")" "$DOCKER_IMAGE" \
+            sh -c 'lavacli identities add --token "$LAVA_TOKEN" --uri https://lava-oss.qualcomm.com/RPC2 --username "$LAVA_USER" production && lavacli -i production jobs submit ./renders/lava_job_definition.yaml' 2>&1)" || { echo "$out"; exit 1; }
+          job_id="$(echo "$out" | awk '/^[0-9]+$/ { id=$1 } END { print id }')"
+          [ -n "$job_id" ] || { echo "No job id returned"; echo "$out"; exit 1; }
+          echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          echo "job_url=https://lava-oss.qualcomm.com/scheduler/job/$job_id" >> "$GITHUB_OUTPUT"
+          echo "Lava job: https://lava-oss.qualcomm.com/scheduler/job/$job_id" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for LAVA job
+        env:
+          JOB_ID: ${{ steps.submit.outputs.job_id }}
+          LAVA_TOKEN: ${{ secrets.LAVA_OSS_TOKEN }}
+          LAVA_USER: ${{ secrets.LAVA_OSS_USER }}
+        run: |
+          set -uo pipefail
+          show() {
+            docker run -i --rm -e LAVA_TOKEN -e LAVA_USER -e JOB_ID "$DOCKER_IMAGE" \
+              sh -c 'lavacli identities add --token "$LAVA_TOKEN" --uri https://lava-oss.qualcomm.com/RPC2 --username "$LAVA_USER" production && lavacli -i production jobs show "$JOB_ID"' 2>&1 || true
+          }
+          start=$(date +%s)
+          while :; do
+            raw="$(show)"
+            state=$(echo "$raw" | awk -F: 'tolower($1)=="state"{gsub(/^ +| +$/,"",$2); print $2}')
+            echo "state: ${state:-unknown}"
+            [ "$state" = "Finished" ] && break
+            [ $(( $(date +%s) - start )) -ge 18000 ] && { echo "Timed out after 5h"; exit 1; }
+            sleep 30
+          done
+          health=$(echo "$raw" | awk -F: '/Health/{gsub(/^ +| +$/,"",$2); print $2; exit}')
+          echo "health: $health"
+          [ "$health" = "Complete" ]
+
+  final-status:
+    if: always()
+    needs: [init-status, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: qualcomm-linux/kernel-config/.github/actions/workflow_status@main
+        with:
+          sha: ${{ inputs.sha }}
+          action_mode: ${{ needs.test.result }}
+          check_name: ubuntu-lava-test
+          repo: ${{ inputs.repo }}
+          GH_TOKEN: ${{ secrets.PAT }}
