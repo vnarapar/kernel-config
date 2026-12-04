@@ -42,6 +42,11 @@ on:
         type: string
         required: false
         default: patch0.xml patch1.xml patch2.xml patch3.xml patch4.xml patch5.xml
+      testkit_revision:
+        description: qcom-linux-testkit revision used for the test definitions
+        type: string
+        required: false
+        default: testkit-2026.09.21
       test_args:
         description: Extra job_render arguments selecting tests, e.g. "--meta-qcom-nightly_config1"
         type: string
@@ -57,6 +62,7 @@ on:
       firehose_program: {type: string, required: false, default: prog_firehose_ddr.elf}
       rawprogram: {type: string, required: false, default: "rawprogram0.xml rawprogram1.xml rawprogram2.xml rawprogram3.xml rawprogram4.xml rawprogram5.xml"}
       patch: {type: string, required: false, default: "patch0.xml patch1.xml patch2.xml patch3.xml patch4.xml patch5.xml"}
+      testkit_revision: {type: string, required: false, default: testkit-2026.09.21}
       test_args: {type: string, required: false, default: "--meta-qcom-nightly_config1"}
 
 jobs:
@@ -151,6 +157,7 @@ jobs:
       - name: Render LAVA job definition
         env:
           TEST_ARGS: ${{ inputs.test_args }}
+          TESTKIT_REVISION: ${{ inputs.testkit_revision }}
           UBUNTU_IMAGE_PATH: ${{ steps.image.outputs.path }}
           STORAGE: ${{ matrix.storage }}
           FIREHOSE_PROGRAM: ${{ matrix.firehose_program || inputs.firehose_program }}
@@ -163,7 +170,7 @@ jobs:
           rm -f renders/lava_job_definition*.yaml
           export TARGET="$MACHINE" TARGET_DTB="$MACHINE" BOOT_METHOD=flasher DISTRO_TYPE=Ubuntu
           # shellcheck disable=SC2086
-          python3 lava_Job_definition_generator.py --localjson ./data/cloudData.json --tag qcom-next_ci $TEST_ARGS
+          python3 lava_Job_definition_generator.py --localjson ./data/cloudData.json --tag qcom-next_ci --testkit_revision "$TESTKIT_REVISION" $TEST_ARGS
           grep -q 'DISTRO_TYPE=Ubuntu' renders/lava_job_definition.yaml
 
       - name: Submit LAVA job
@@ -179,6 +186,7 @@ jobs:
           job_id="$(echo "$out" | awk '/^[0-9]+$/ { id=$1 } END { print id }')"
           [ -n "$job_id" ] || { echo "No job id returned"; echo "$out"; exit 1; }
           echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          echo "JOB_ID=$job_id" >> "$GITHUB_ENV"
           echo "job_url=https://lava-oss.qualcomm.com/scheduler/job/$job_id" >> "$GITHUB_OUTPUT"
           echo "Lava job: https://lava-oss.qualcomm.com/scheduler/job/$job_id" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -206,15 +214,94 @@ jobs:
           echo "health: $health"
           [ "$health" = "Complete" ]
 
+      - name: Fetch LAVA results JSON
+        if: always() && steps.submit.outputs.job_id != ''
+        run: |
+          set -euo pipefail
+          mkdir -p lava-results
+          curl -sf "https://lava-oss.qualcomm.com/api/v0.2/jobs/$JOB_ID/tests/?limit=500" > results.json || echo '[]' > results.json
+          SUITE_ID=$(curl -sf "https://lava-oss.qualcomm.com/api/v0.2/jobs/$JOB_ID/suites/"             | jq -r '[.results[] | select(.name != "lava") | .id][0] // empty' || true)
+          echo "Test suite id: ${SUITE_ID:-none}"
+          if [ -n "$SUITE_ID" ]; then
+            jq --argjson suite_id "$SUITE_ID" '
+              (if type=="object" and .results then .results else . end)
+              | map(select(.suite == $suite_id))
+              | map(select(.result == "pass" or .result == "fail" or .result == "skip" or .result == "error"))
+              | map({name: .name, result: .result})' results.json > "lava-results/Tests-ubuntu-${MACHINE}-${FLAVOR}.json"
+          else
+            echo '[]' > "lava-results/Tests-ubuntu-${MACHINE}-${FLAVOR}.json"
+          fi
+          echo "- [Job $JOB_ID on $MACHINE (ubuntu-$FLAVOR)](https://lava-oss.qualcomm.com/scheduler/job/$JOB_ID)" | tee job_info.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LAVA results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tests-ubuntu-${{ matrix.device_type }}-${{ inputs.image_flavor }}
+          path: |
+            lava-results/*.json
+            job_info.md
+          if-no-files-found: ignore
+
+  test-results:
+    name: Evaluate Ubuntu LAVA results
+    if: always() && needs.test.result != 'skipped'
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download LAVA result artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: Tests-ubuntu-*
+          path: lava-results
+          merge-multiple: true
+
+      - name: Evaluate known failures
+        id: result_summary
+        uses: ./.github/actions/evaluate_lava_results
+        with:
+          known_failures_file: pre-merge-known-failures.yaml
+          branch: ${{ inputs.repo }}
+          summary_title: Ubuntu LAVA test results
+          expected_targets: >-
+            ["ubuntu-qcs6490-rb3gen2-${{ inputs.image_flavor }}","ubuntu-lemans-evk-${{ inputs.image_flavor }}","ubuntu-monaco-evk-${{ inputs.image_flavor }}","ubuntu-hamoa-evk-${{ inputs.image_flavor }}","ubuntu-purwa-evk-${{ inputs.image_flavor }}"]
+
+      - name: Post test result summary on PR
+        if: always() && inputs.pr != '' && inputs.pr != '0'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          TARGET_REPO: ${{ inputs.repo }}
+          SUMMARY_FILE: ${{ steps.result_summary.outputs.summary_file }}
+        with:
+          github-token: ${{ secrets.PAT || github.token }}
+          script: |
+            const fs = require('fs');
+            const [owner, repo] = process.env.TARGET_REPO.split('/');
+            const f = process.env.SUMMARY_FILE;
+            const body = f && fs.existsSync(f) ? fs.readFileSync(f, 'utf8')
+              : '### Ubuntu LAVA test results
+
+Result evaluation did not complete; see the workflow logs.';
+            await github.rest.issues.createComment({owner, repo, issue_number: Number(process.env.PR_NUMBER), body});
+
+      - name: Fail on unexpected failures or test workflow failure
+        if: always() && (needs.test.result != 'success' || steps.result_summary.outputs.failed == '1')
+        run: exit 1
+
   final-status:
     if: always()
-    needs: [init-status, test]
+    needs: [init-status, test, test-results]
     runs-on: ubuntu-latest
     steps:
       - uses: qualcomm-linux/kernel-config/.github/actions/workflow_status@main
         with:
           sha: ${{ inputs.sha }}
-          action_mode: ${{ needs.test.result }}
+          action_mode: ${{ needs.test-results.result != 'skipped' && needs.test-results.result || needs.test.result }}
           check_name: ubuntu-lava-test
           repo: ${{ inputs.repo }}
           GH_TOKEN: ${{ secrets.PAT }}
