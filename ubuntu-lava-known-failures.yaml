@@ -1,0 +1,11 @@
+# Known Ubuntu LAVA test failures that should not block the ubuntu-lava-test check.
+#
+# Each entry may specify target, name, and result. target is the LAVA result
+# label, ubuntu-<device_type>-<flavor> (e.g. ubuntu-lemans-evk-desktop); use "*"
+# to match any target. Omit result or use "*" to match any result.
+branches:
+  "*":
+    failures: []
+    # - target: ubuntu-lemans-evk-desktop
+    #   name: Some_Test_Name
+    #   result: fail
