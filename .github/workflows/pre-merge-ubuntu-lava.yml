@@ -1,5 +1,5 @@
 name: pre_merge_ubuntu_lava
-run-name: "ubuntu LAVA: ${{ inputs.repo }} ${{ inputs.sha }} (build ${{ inputs.build_run }})"
+run-name: "ubuntu LAVA (5 devices): ${{ inputs.repo }} ${{ inputs.sha }} (build ${{ inputs.build_run }})"
 
 # Runs alongside ubuntu-qcom-kernel's own "Distro image validation" flow.
 # Does not touch the kernel/yocto pre_merge pipeline.
@@ -30,11 +30,6 @@ on:
         type: string
         required: false
         default: desktop
-      machine:
-        description: Machine key from ci/MACHINES.json
-        type: string
-        required: false
-        default: lemans-evk
       firehose_program:
         type: string
         required: false
@@ -59,7 +54,6 @@ on:
       repo: {type: string, required: false, default: qualcomm-linux/ubuntu-qcom-kernel}
       build_run: {type: string, required: true}
       image_flavor: {type: string, required: false, default: desktop}
-      machine: {type: string, required: false, default: lemans-evk}
       firehose_program: {type: string, required: false, default: prog_firehose_ddr.elf}
       rawprogram: {type: string, required: false, default: "rawprogram0.xml rawprogram1.xml rawprogram2.xml rawprogram3.xml rawprogram4.xml rawprogram5.xml"}
       patch: {type: string, required: false, default: "patch0.xml patch1.xml patch2.xml patch3.xml patch4.xml patch5.xml"}
@@ -78,19 +72,29 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT }}
 
   test:
+    name: Test ${{ matrix.device_type }}
     needs: init-status
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {device_type: qcs6490-rb3gen2, board: qcs6490-rb3gen2-vision-kit, storage: ufs}
+          - {device_type: lemans-evk,      board: iq-9075-evk,                storage: ufs}
+          - {device_type: monaco-evk,      board: iq-8275-evk,                storage: ufs}
+          - {device_type: hamoa-evk,       board: iq-x7181-evk,               storage: ufs}
+          - {device_type: purwa-evk,       board: iq-x7181-evk,               storage: ufs}
     runs-on:
       group: GHA-Kernel-SelfHosted-RG
       labels: [self-hosted, kernel-prd-u2404-x64-large-od-ephem]
-    outputs:
-      job_url: ${{ steps.submit.outputs.job_url }}
     env:
       DOCKER_IMAGE: ${{ vars.TECH_TEAM_NAMESPACE }}/kmake-image:${{ vars.KMAKE_IMAGE_VERSION }}
       IMAGE_BUCKET: qli-prd-lecore-gh-artifacts
       IMAGE_PREFIX: qualcomm-linux/pkg/premerge/ubuntu-qcom-kernel
       BUILD_RUN: ${{ inputs.build_run }}
       FLAVOR: ${{ inputs.image_flavor }}
-      MACHINE: ${{ inputs.machine }}
+      MACHINE: ${{ matrix.device_type }}
+      BOARD: ${{ matrix.board }}
+      STORAGE_TYPE: ${{ matrix.storage }}
     steps:
       - uses: actions/checkout@v4
 
@@ -109,22 +113,17 @@ jobs:
       - name: Clone job_render
         run: cd .. && git clone https://github.com/qualcomm-linux/job_render
 
-      - name: Resolve machine and presign Ubuntu image
+      - name: Presign Ubuntu image
         id: image
         run: |
           set -euo pipefail
-          lavaname=$(jq -er --arg m "$MACHINE" '.[$m].lavaname' ci/MACHINES.json)
-          board=$(jq -er --arg m "$MACHINE" '.[$m].rootfs' ci/MACHINES.json)
-          storage=$(jq -er --arg m "$MACHINE" '.[$m].storage' ci/MACHINES.json)
           key="$IMAGE_PREFIX/$BUILD_RUN/qcom-ubuntu-iot-resolute-${FLAVOR}-canonical.images.tar.gz"
           aws s3api head-object --bucket "$IMAGE_BUCKET" --key "$key" >/dev/null
           url=$(aws s3 presign "s3://$IMAGE_BUCKET/$key" --expires-in 259200)
           echo "::add-mask::$url"
           {
             echo "url=$url"
-            echo "lavaname=$lavaname"
-            echo "storage=$storage"
-            echo "path=qcom-ubuntu-iot-resolute-${FLAVOR}-canonical.images/${board}/${storage}"
+            echo "path=qcom-ubuntu-iot-resolute-${FLAVOR}-canonical.images/${BOARD}/${STORAGE_TYPE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create cloudData.json
@@ -152,9 +151,8 @@ jobs:
       - name: Render LAVA job definition
         env:
           TEST_ARGS: ${{ inputs.test_args }}
-          RENDER_LAVANAME: ${{ steps.image.outputs.lavaname }}
           UBUNTU_IMAGE_PATH: ${{ steps.image.outputs.path }}
-          STORAGE: ${{ steps.image.outputs.storage }}
+          STORAGE: ${{ matrix.storage }}
           FIREHOSE_PROGRAM: ${{ inputs.firehose_program }}
           RAWPROGRAM: ${{ inputs.rawprogram }}
           PATCH: ${{ inputs.patch }}
@@ -163,7 +161,7 @@ jobs:
           cd ../job_render
           mkdir -p renders
           rm -f renders/lava_job_definition*.yaml
-          export TARGET="$RENDER_LAVANAME" TARGET_DTB="$MACHINE" BOOT_METHOD=flasher DISTRO_TYPE=Ubuntu
+          export TARGET="$MACHINE" TARGET_DTB="$MACHINE" BOOT_METHOD=flasher DISTRO_TYPE=Ubuntu
           # shellcheck disable=SC2086
           python3 lava_Job_definition_generator.py --localjson ./data/cloudData.json --tag qcom-next_ci $TEST_ARGS
           grep -q 'DISTRO_TYPE=Ubuntu' renders/lava_job_definition.yaml
